@@ -56,12 +56,18 @@ function renderBlockGrid() {
     const card = document.createElement("div");
     let cls = "block-card";
     let kindLabel = "空位";
-    if (job) { cls += " inflight"; kindLabel = `回源中: ${job.reason}`; }
+    if (job) {
+      cls += " inflight";
+      kindLabel = job.reason === "refresh"
+        ? "刷新中: 旧内容可读"
+        : `回源中: ${job.reason}`;
+    }
     else if (e) {
       cls += ` ${e.kind}`;
       if (e.kind === "prewarm" && e.used) cls += " prewarm-used";
       kindLabel = e.kind === "startup" ? "启动用块" : (e.used ? "预热块(已读)" : "预热块");
     }
+    if (e?.refreshing) { cls += " refreshing"; kindLabel += " · 刷新中"; }
     if (selected.has(i)) cls += " selected";
     card.className = cls;
     const st = STATE?.stats?.[i] || {};
@@ -98,24 +104,32 @@ function renderCacheTable() {
 
   for (const e of STATE.entries) {
     const tr = document.createElement("tr");
+    const statusHtml = e.refreshing
+      ? '<span class="warn chip refreshing">刷新中（锁定原槽位）</span>'
+      : '<span class="ok">正常</span>';
     tr.innerHTML = `
       <td>#${e.block}</td>
       <td>${e.kind === "startup" ? '<span class="ok">启动用</span>' : "预热"}</td>
       <td>${e.used ? "是" : "否"}</td>
       <td>${e.bytes}</td>
       <td>${new Date(e.last_read_at * 1000).toLocaleTimeString()}</td>
+      <td>${statusHtml}</td>
       <td></td>`;
     const td = tr.lastElementChild;
     const readBtn = document.createElement("button");
     readBtn.className = "small";
     readBtn.textContent = "启动读";
     readBtn.onclick = () => startupRead(e.block);
+    const refreshBtn = document.createElement("button");
+    refreshBtn.className = "small";
+    refreshBtn.textContent = "刷新";
+    refreshBtn.onclick = () => refreshBlock(e.block);
     const evictBtn = document.createElement("button");
     evictBtn.className = "small";
     evictBtn.textContent = "淘汰";
     evictBtn.style.marginLeft = "6px";
     evictBtn.onclick = async () => { await post(`/api/blocks/${e.block}/evict`); refreshState(); };
-    td.append(readBtn, evictBtn);
+    td.append(readBtn, refreshBtn, evictBtn);
     tbody.appendChild(tr);
   }
 }
@@ -192,9 +206,18 @@ async function showReadResult(idx, result) {
     <div class="kv">
       <b>块</b><span>#${idx}</span>
       <b>结果</b><span>${status}</span>
-      <b>共用回源</b><span>${result.shared_inflight ? "是（与慢预热共用同一回源）" : "否"}</span>
+      <b>共用回源</b><span>${result.shared_inflight ? "是（与在途回源共用）" : "否"}</span>
       <b>预热转换</b><span>${result.converted_from_prewarm ? "是，预热块 → 启动用块" : "—"}</span>
       <b>发生回源</b><span>${result.origin_fetch ? "是" : "否"}</span>`;
+  if (result.origin_fetch && result.result === "miss") {
+    html += `<b>回源后是否入缓存</b><span>${
+      result.stored
+        ? '<span class="ok">是，已写入缓存（空位或淘汰可淘汰块）</span>'
+        : '<span class="warn">否，无可用槽位，仅返回内容</span>'
+    }</span>`;
+  } else if (result.origin_fetch && result.result === "error") {
+    html += `<b>回源后是否入缓存</b><span class="bad">否（回源失败，未写入）</span>`;
+  }
   if (result.error) html += `<b>错误</b><span class="bad">${escapeHtml(result.error)}</span>`;
   html += `</div>`;
   if (result.content) {
@@ -217,6 +240,34 @@ async function startupRead(idx) {
     await showReadResult(idx, result);
   } catch (e) {
     $("#readResult").innerHTML = `<span class="bad">请求失败: ${escapeHtml(e.message)}</span>`;
+  }
+  await refreshState();
+}
+
+async function showRefreshResult(idx, result) {
+  const box = $("#readResult");
+  if (result.action === "skipped") {
+    box.innerHTML = `<div class="kv"><b>块</b><span>#${idx}</span>
+      <b>刷新</b><span class="warn">已跳过：${escapeHtml(result.reason)}</span></div>`;
+    return;
+  }
+  if (result.action === "failed") {
+    box.innerHTML = `<div class="kv"><b>块</b><span>#${idx}</span>
+      <b>刷新</b><span class="bad">失败，${result.kept_old_block ? "原块保留，恢复正常淘汰资格" : "原缓存无此块"}</span>
+      <b>错误</b><span class="bad">${escapeHtml(result.reason || "")}</span></div>`;
+    return;
+  }
+  box.innerHTML = `<div class="kv"><b>块</b><span>#${idx}</span>
+    <b>刷新</b><span class="ok">成功，原槽位替换内容，块类型保留为 ${escapeHtml(result.kind || "")}</span>
+    <b>入缓存</b><span>${result.stored ? "是" : "否（无可用槽位）"}</span></div>`;
+}
+
+async function refreshBlock(idx) {
+  try {
+    const result = await post(`/api/blocks/${idx}/refresh`, {});
+    await showRefreshResult(idx, result);
+  } catch (e) {
+    $("#readResult").innerHTML = `<span class="bad">刷新请求失败: ${escapeHtml(e.message)}</span>`;
   }
   await refreshState();
 }

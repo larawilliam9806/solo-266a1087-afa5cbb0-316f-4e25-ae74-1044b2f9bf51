@@ -243,6 +243,135 @@ def run(base: str) -> int:
     check("prewarm after completion skips cached",
           r["action"] == "skipped" and r["reason"] == "skip-already-cached-prewarm", str(r))
 
+    print("# 7. refresh race at full capacity: slow refresh + concurrent startup miss")
+    req("POST", f"{base}/api/reset", {})
+    req("POST", f"{base}/api/origin/config/reset", {})
+    # 7a. Refresh SUCCEEDS while an uncached block does a startup read.
+    refresh_block, miss_block = 1, cap + 1
+    req("POST", f"{base}/api/prewarm", {"blocks": list(range(cap))})
+    req("POST", f"{base}/api/origin/blocks/{refresh_block}/config",
+        {"delay_seconds": 2.0, "fail_times": 0, "failing": False})
+    _, state = req("GET", f"{base}/api/state")
+    before = next(e for e in state["entries"] if e["block"] == refresh_block)
+    assert before["refreshing"] is False
+
+    out = {}
+    th = threading.Thread(
+        target=lambda: out.update(refresh=req(
+            "POST", f"{base}/api/blocks/{refresh_block}/refresh")[1]))
+    th.start()
+    time.sleep(0.7)  # let the slow refresh start
+    _, state = req("GET", f"{base}/api/state")
+    check("refresh is in flight without an extra slot reservation",
+          any(j["block"] == refresh_block and j["reason"] == "refresh"
+              and j["reserves_slot"] is False for j in state["inflight"])
+          and state["reserved"] <= cap, str(state["inflight"]))
+    check("refreshing block stays cached and is marked refreshing",
+          any(e["block"] == refresh_block and e["refreshing"] is True
+              for e in state["entries"]), str(state["entries"]))
+    # Old content remains hittable while the refresh runs.
+    _, r = req("GET", f"{base}/api/blocks/{refresh_block}")
+    check("startup read during refresh hits the old cached content",
+          r["result"] == "hit" and r["origin_fetch"] is False
+          and r["stored"] is True, str(r))
+    _, r = req("GET", f"{base}/api/blocks/{miss_block}")
+    check("concurrent startup miss goes to origin and reports storage",
+          r["result"] == "miss" and r["origin_fetch"] is True
+          and r["stored"] is True, str(r))
+    th.join(timeout=15)
+    check("refresh request completed successfully",
+          out.get("refresh", {}).get("action") == "refreshed", str(out))
+    _, state = req("GET", f"{base}/api/state")
+    idx = {e["block"]: e for e in state["entries"]}
+    check("refreshed block keeps its slot and kind, flag cleared",
+          refresh_block in idx and idx[refresh_block]["refreshing"] is False
+          and idx[refresh_block]["kind"] == "startup", str(idx.get(refresh_block)))
+    check("missed block stored as startup",
+          miss_block in idx and idx[miss_block]["kind"] == "startup", str(idx))
+    check("cache never exceeds capacity and holds exactly capacity entries",
+          state["used"] == cap and state["reserved"] <= cap,
+          f'{state["used"]}/{state["reserved"]}')
+    evicts = [e for e in reversed(state["events"]) if e["event"] == "evict"]
+    check("exactly one block evicted, never the refreshing block",
+          len(evicts) == 1 and evicts[0]["block"] != refresh_block
+          and evicts[0]["to_make_room_for"] == miss_block, str(evicts))
+
+    # 7b. Refresh FAILS while another uncached block does a startup read.
+    req("POST", f"{base}/api/reset", {})
+    req("POST", f"{base}/api/origin/config/reset", {})
+    req("POST", f"{base}/api/prewarm", {"blocks": list(range(cap))})
+    req("POST", f"{base}/api/origin/blocks/{refresh_block}/config",
+        {"delay_seconds": 1.5, "fail_times": 1, "failing": False})
+    _, state = req("GET", f"{base}/api/state")
+    before = next(e for e in state["entries"] if e["block"] == refresh_block)
+    miss_block_b = cap + 2
+    out = {}
+    th = threading.Thread(
+        target=lambda: out.update(refresh=req(
+            "POST", f"{base}/api/blocks/{refresh_block}/refresh")[1]))
+    th.start()
+    time.sleep(0.6)
+    _, r = req("GET", f"{base}/api/blocks/{miss_block_b}")
+    check("startup miss alongside failing refresh still returns data",
+          r["result"] == "miss" and r["stored"] is True, str(r))
+    th.join(timeout=15)
+    check("refresh reports failure and honestly says the old block was kept",
+          out.get("refresh", {}).get("action") == "failed"
+          and out["refresh"].get("kept_old_block") is True, str(out))
+    _, state = req("GET", f"{base}/api/state")
+    idx = {e["block"]: e for e in state["entries"]}
+    kept = idx.get(refresh_block)
+    check("failed refresh leaves the old block in cache, evictable again",
+          kept is not None and kept["refreshing"] is False
+          and kept["bytes"] == before["bytes"]
+          and kept["kind"] == before["kind"], str(kept))
+    check("missed block was stored and cache stays within capacity",
+          miss_block_b in idx and state["used"] == cap
+          and state["reserved"] <= cap, str(state["used"]))
+    check("the refreshing block was never the eviction victim",
+          all(e["block"] != refresh_block
+              for e in state["events"] if e["event"] == "evict"), "")
+
+    # 7c. No evictable slot: content is returned but not cached.
+    req("POST", f"{base}/api/reset", {})
+    req("POST", f"{base}/api/origin/config/reset", {})
+    req("POST", f"{base}/api/prewarm", {"blocks": list(range(cap))})
+    # Pin every entry with a slow refresh so nothing is evictable.
+    for b in range(cap):
+        req("POST", f"{base}/api/origin/blocks/{b}/config",
+            {"delay_seconds": 3.0, "fail_times": 0, "failing": False})
+    threads = [
+        threading.Thread(target=lambda b=b: req(
+            "POST", f"{base}/api/blocks/{b}/refresh"))
+        for b in range(cap)
+    ]
+    for t in threads:
+        t.start()
+    time.sleep(1.0)
+    _, state = req("GET", f"{base}/api/state")
+    check("all entries refreshing while cache is full",
+          len(state["entries"]) == cap
+          and all(e["refreshing"] for e in state["entries"]), "")
+    no_slot_block = cap + 3
+    _, r = req("GET", f"{base}/api/blocks/{no_slot_block}")
+    check("no-slot miss still returns the origin payload",
+          r["result"] == "miss" and r["origin_fetch"] is True
+          and base64.b64decode(r["content"]["base64"]).startswith(
+              f"BLOCK {no_slot_block:03d}".encode()), str(r))
+    check("no-slot miss is not cached and explains it via stored=false",
+          r["stored"] is False, str(r))
+    _, state = req("GET", f"{base}/api/state")
+    check("cache contents and capacity unchanged after no-slot miss",
+          all(e["block"] != no_slot_block for e in state["entries"])
+          and state["used"] == cap and state["reserved"] <= cap,
+          str(state["entries"]))
+    check("store-skipped-no-slot event recorded",
+          any(e["event"] == "store-skipped-no-slot"
+              and e["block"] == no_slot_block for e in state["events"]), "")
+    for t in threads:
+        t.join(timeout=20)
+    req("POST", f"{base}/api/origin/config/reset", {})
+
     print(f"\n== {PASS} passed, {FAIL} failed ==")
     return 1 if FAIL else 0
 

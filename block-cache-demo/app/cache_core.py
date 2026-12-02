@@ -2,14 +2,27 @@
 
 Design rules implemented here
 -----------------------------
-* The cache holds at most ``capacity`` blocks (counted as cached entries plus
-  in-flight reservations, so a slow prewarm occupies a slot).
+* The cache holds at most ``capacity`` blocks, counted as cached entries plus
+  in-flight *reservations*. Only a fetch for a block that has no entry yet
+  (prewarm, or a refresh of a missing block) reserves a slot; a refresh of a
+  cached block keeps using the entry's existing slot, so ``reserved`` can
+  never exceed ``capacity``.
 * Prewarm only fills empty slots: cached blocks and blocks already being
   fetched are skipped with an explicit reason.
 * A startup read that hits a prewarmed block converts it into a startup block
   (no origin traffic).
-* When a slot is needed, unused prewarmed blocks are evicted first.
-* A slow prewarm never blocks other blocks: each prewarm runs as its own
+* A startup read of an uncached block always goes to the origin. When the
+  payload comes back it is stored if a slot is free; otherwise one evictable
+  block is evicted (unused prewarmed blocks first, then LRU). If no evictable
+  block exists, the payload is still returned to the reader but is not cached.
+* A **refreshing** block stays in its original slot:
+  - its old content remains readable (startup reads hit the old entry);
+  - automatic eviction skips it while the refresh is in flight;
+  - on success the payload is replaced in place and the block kind captured
+    at refresh start is preserved;
+  - on failure the old block is kept untouched;
+  - when the refresh ends (either way) the block is evictable again.
+* A slow prewarm never blocks other blocks: each fetch runs as its own
   task; startup reads go to the origin immediately and *share* the in-flight
   fetch for the same block.
 * A failed fetch never removes an existing block; the next request retries
@@ -48,6 +61,9 @@ class Entry:
     used: bool = False
     created_at: float = field(default_factory=time.time)
     last_read_at: float = field(default_factory=time.time)
+    # True while a refresh fetch for this entry is in flight. The entry keeps
+    # its slot, stays readable with the old content and is eviction-proof.
+    refreshing: bool = False
 
 
 @dataclass
@@ -60,6 +76,12 @@ class FetchJob:
     data: Optional[bytes] = None
     error: Optional[str] = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
+    # A fetch for a block without an entry occupies a capacity slot up front.
+    # A refresh of a cached block reuses that entry's slot and does not reserve.
+    reserves_slot: bool = True
+    # Set once the fetch has finished: True when the payload was stored,
+    # False when the reader got data but nothing was cached (no slot).
+    stored: Optional[bool] = None
 
 
 class CacheCore:
@@ -105,19 +127,38 @@ class CacheCore:
         return list(self._events)
 
     def _reserved(self) -> int:
-        """Slots occupied by cached entries plus in-flight reservations."""
-        return len(self.entries) + len(self.jobs)
+        """Cached entries plus in-flight slot reservations.
+
+        Refresh fetches of cached blocks do not reserve: they reuse the
+        entry's own slot, so this value can never exceed ``capacity``.
+        """
+        reservations = sum(1 for job in self.jobs.values() if job.reserves_slot)
+        return len(self.entries) + reservations
 
     def _evict_one_locked(self, needed_for: int) -> int | None:
-        """Evict under the lock. Prefer never-used prewarmed blocks."""
+        """Evict one eligible entry under the lock.
+
+        Priority: never-used prewarmed blocks (oldest first), then the least
+        recently read entry. Blocks currently being refreshed are pinned in
+        their slot and are never automatic-eviction victims. Returns the
+        victim index, or ``None`` when nothing is evictable.
+        """
+        candidates = [e for e in self.entries.values() if not e.refreshing]
+        if not candidates:
+            self.log(
+                "evict-skip-no-eligible",
+                needed_for,
+                reason="all-cached-blocks-refreshing",
+            )
+            return None
         prewarm_unused = [
-            e for e in self.entries.values() if e.kind == KIND_PREWARM and not e.used
+            e for e in candidates if e.kind == KIND_PREWARM and not e.used
         ]
         if prewarm_unused:
             victim = min(prewarm_unused, key=lambda e: e.created_at)
         else:
             # Fallback: least recently read entry of any kind.
-            victim = min(self.entries.values(), key=lambda e: e.last_read_at)
+            victim = min(candidates, key=lambda e: e.last_read_at)
         del self.entries[victim.index]
         self._stat(victim.index)["evictions"] += 1
         self.log(
@@ -130,12 +171,14 @@ class CacheCore:
         return victim.index
 
     # ------------------------------------------------------------- fetch jobs
-    def _start_job_locked(self, idx: int, reason: str) -> FetchJob:
-        job = FetchJob(index=idx, reason=reason)
+    def _start_job_locked(
+        self, idx: int, reason: str, reserves_slot: bool = True
+    ) -> FetchJob:
+        job = FetchJob(index=idx, reason=reason, reserves_slot=reserves_slot)
         job.waiters[reason] = True
         self.jobs[idx] = job
         self._stat(idx)["fetches"] += 1
-        self.log("fetch-start", idx, reason=reason)
+        self.log("fetch-start", idx, reason=reason, reserves_slot=reserves_slot)
         gen = self.generation
         job.task = asyncio.create_task(self._run_fetch(idx, gen))
         return job
@@ -160,36 +203,61 @@ class CacheCore:
                 if job.error is None:
                     await self._store_after_fetch_locked(idx, job)
                 else:
-                    # Rule: a failed fetch never removes an existing block.
-                    self.log(
-                        "fetch-fail-kept-old",
-                        idx,
-                        kept=idx in self.entries,
-                        reason=REASON_REFRESH if job.reason == REASON_REFRESH else job.reason,
-                    )
+                    await self._handle_fetch_failure_locked(idx, job)
             job.done.set()
 
+    async def _handle_fetch_failure_locked(self, idx: int, job: FetchJob) -> None:
+        """Rule: a failed fetch never removes an existing block."""
+        entry = self.entries.get(idx)
+        kept = entry is not None
+        if entry is not None:
+            # The refresh window ends: the block becomes evictable again.
+            entry.refreshing = False
+        job.stored = False
+        self.log(
+            "fetch-fail-kept-old",
+            idx,
+            kept=kept,
+            reason=REASON_REFRESH if job.reason == REASON_REFRESH else job.reason,
+        )
+
     async def _store_after_fetch_locked(self, idx: int, job: FetchJob) -> None:
-        kind = KIND_STARTUP if REASON_STARTUP in job.waiters else KIND_PREWARM
         if idx in self.entries:
-            # Refresh path (or an entry that survived a shared-fetch window):
-            # replace data, keep/upgrade kind, mark used.
+            # Refresh of a cached block: replace the payload in the same slot.
+            # The block kind captured at refresh start is preserved; used flag
+            # and read timestamps are left untouched.
             old = self.entries[idx]
             old.data = job.data
-            old.kind = KIND_STARTUP if kind == KIND_STARTUP else old.kind
-            old.used = True
-            old.last_read_at = time.time()
-            self.log("store-replace", idx, kind=old.kind, waiters=sorted(job.waiters))
+            old.refreshing = False
+            job.stored = True
+            self.log(
+                "store-replace",
+                idx,
+                kind=old.kind,
+                preserved_kind=True,
+                waiters=sorted(job.waiters),
+            )
             return
 
-        # No entry: need a free slot. Startup reads may oversubscribe slightly;
-        # prewarm reserved its slot up front.
+        # No entry: store the fetched payload if capacity allows. Startup
+        # fetches do not reserve up front, so evict at most one victim here;
+        # prewarm/refresh-of-missing jobs reserved their slot before starting.
+        kind = KIND_STARTUP if REASON_STARTUP in job.waiters else KIND_PREWARM
         while self._reserved() >= self.capacity:
-            if not self.entries:
-                self.log("store-oversubscribed", idx, kind=kind)
-                break
-            self._evict_one_locked(idx)
-        self.entries[idx] = Entry(index=idx, data=job.data, kind=kind, used=(kind == KIND_STARTUP))
+            victim = self._evict_one_locked(idx)
+            if victim is None:
+                # Every cached block is pinned by an in-flight refresh. The
+                # reader still gets the payload; caching it is skipped.
+                job.stored = False
+                self.log("store-skipped-no-slot", idx, kind=kind)
+                return
+        self.entries[idx] = Entry(
+            index=idx,
+            data=job.data,
+            kind=kind,
+            used=(kind == KIND_STARTUP),
+        )
+        job.stored = True
         self.log("store", idx, kind=kind, waiters=sorted(job.waiters))
 
     # ------------------------------------------------------------------ public
@@ -211,12 +279,17 @@ class CacheCore:
             if self._reserved() >= self.capacity:
                 self.log("prewarm-skip", idx, reason=SKIP_FULL, capacity=self.capacity)
                 return {"block": idx, "action": "skipped", "reason": SKIP_FULL}
-            job = self._start_job_locked(idx, REASON_PREWARM)
+            job = self._start_job_locked(idx, REASON_PREWARM, reserves_slot=True)
 
         await job.done.wait()
         if job.error is not None:
             return {"block": idx, "action": "failed", "reason": job.error}
-        return {"block": idx, "action": "prewarmed", "kind": KIND_PREWARM}
+        return {
+            "block": idx,
+            "action": "prewarmed",
+            "kind": KIND_PREWARM,
+            "stored": job.stored,
+        }
 
     async def startup_read(self, idx: int) -> dict:
         """VM boot read of one block. Returns data plus hit/miss diagnostics."""
@@ -224,6 +297,7 @@ class CacheCore:
             self._stat(idx)["startup_requests"] += 1
             entry = self.entries.get(idx)
             if entry is not None:
+                # A refreshing entry still serves its old content.
                 entry.used = True
                 entry.last_read_at = time.time()
                 converted = entry.kind == KIND_PREWARM
@@ -235,6 +309,7 @@ class CacheCore:
                     idx,
                     converted=converted,
                     kind=KIND_STARTUP,
+                    refreshing=entry.refreshing,
                 )
                 return {
                     "block": idx,
@@ -242,18 +317,24 @@ class CacheCore:
                     "converted_from_prewarm": converted,
                     "data": entry.data,
                     "origin_fetch": False,
+                    "stored": True,
                 }
 
             self._stat(idx)["misses"] += 1
             job = self.jobs.get(idx)
             if job is not None:
-                # Share the in-flight (possibly slow prewarm) fetch.
+                # Share the in-flight (possibly slow prewarm/refresh) fetch.
                 job.waiter_count += 1
                 job.waiters[REASON_STARTUP] = True
                 shared = True
                 self.log("startup-join-inflight", idx, original_reason=job.reason)
             else:
-                job = self._start_job_locked(idx, REASON_STARTUP)
+                # Startup reads always go to the origin even when the cache is
+                # full; no slot is reserved up front. Storage is decided once
+                # the payload arrives.
+                job = self._start_job_locked(
+                    idx, REASON_STARTUP, reserves_slot=False
+                )
                 shared = False
                 self.log("startup-miss-fetch", idx)
 
@@ -265,6 +346,7 @@ class CacheCore:
                 "result": "error",
                 "shared_inflight": shared,
                 "origin_fetch": True,
+                "stored": False,
                 "error": job.error,
             }
 
@@ -278,6 +360,7 @@ class CacheCore:
             "startup-read-from-origin",
             idx,
             shared_inflight=shared,
+            stored=job.stored,
             stored_kind=KIND_STARTUP,
         )
         return {
@@ -285,26 +368,60 @@ class CacheCore:
             "result": "miss",
             "shared_inflight": shared,
             "origin_fetch": True,
+            "stored": bool(job.stored),
             "data": data,
         }
 
     async def refresh_block(self, idx: int) -> dict:
-        """Force a re-fetch while keeping the old block on failure."""
+        """Force a re-fetch.
+
+        A cached block keeps its slot and old content while the refresh runs,
+        is protected from automatic eviction, keeps its kind on success and
+        keeps the whole old entry on failure. A missing block is fetched like
+        a normal uncached read and stored when a slot is available.
+        """
         async with self._lock:
             if idx in self.jobs:
                 self.log("refresh-skip", idx, reason=SKIP_INFLIGHT)
                 return {"block": idx, "action": "skipped", "reason": SKIP_INFLIGHT}
-            had_old = idx in self.entries
-            job = self._start_job_locked(idx, REASON_REFRESH)
+            entry = self.entries.get(idx)
+            if entry is not None:
+                # Pin the entry in its slot for the duration of the refresh.
+                entry.refreshing = True
+                kind_at_start = entry.kind
+                job = self._start_job_locked(
+                    idx, REASON_REFRESH, reserves_slot=False
+                )
+            else:
+                kind_at_start = None
+                job = self._start_job_locked(
+                    idx, REASON_REFRESH, reserves_slot=True
+                )
+            self.log(
+                "refresh-start",
+                idx,
+                had_entry=entry is not None,
+                kind=kind_at_start,
+            )
+
         await job.done.wait()
+        async with self._lock:
+            kept_after = idx in self.entries
         if job.error is not None:
             return {
                 "block": idx,
                 "action": "failed",
                 "reason": job.error,
-                "kept_old_block": had_old,
+                "kept_old_block": kept_after,
+                "stored": False,
             }
-        return {"block": idx, "action": "refreshed", "kept_old_block": had_old}
+        return {
+            "block": idx,
+            "action": "refreshed",
+            "kept_old_block": kept_after,
+            "stored": bool(job.stored),
+            "kind": self.entries[idx].kind if kept_after else KIND_PREWARM,
+        }
 
     async def evict(self, idx: int) -> dict:
         async with self._lock:
@@ -336,6 +453,7 @@ class CacheCore:
                 "block": e.index,
                 "kind": e.kind,
                 "used": e.used,
+                "refreshing": e.refreshing,
                 "bytes": len(e.data),
                 "created_at": round(e.created_at, 3),
                 "last_read_at": round(e.last_read_at, 3),
@@ -348,6 +466,7 @@ class CacheCore:
                 "reason": j.reason,
                 "waiters": sorted(j.waiters),
                 "waiter_count": j.waiter_count,
+                "reserves_slot": j.reserves_slot,
             }
             for j in sorted(self.jobs.values(), key=lambda j: j.index)
         ]
